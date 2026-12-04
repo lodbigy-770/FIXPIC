@@ -45,6 +45,7 @@ class EngineState(str, Enum):
 
 class EditController(QObject):
     changed = Signal()                  # המסכה/העבודות השתנו: לצייר מחדש ולעדכן כפתורים
+    strokeMoved = Signal(object)        # המשך משיכה צייר במסכה רק במלבן הזה (x0, y0, x1, y1) או None; נשלח לפני `changed`
     committed = Signal(object)          # JobOutcome עם Patch: התמונה העובדת השתנתה
     imageChanged = Signal(object)       # התמונה העובדת השתנתה (Commit/Undo/Redo); הנתון: המלבן ששונה (x0, y0, x1, y1)
     message = Signal(str)               # הודעת סטטוס
@@ -160,11 +161,12 @@ class EditController(QObject):
             return
         xy = (pt.x(), pt.y())
         try:
-            s.mask.paint([st["last"], xy], self.diameter, erase=st["erase"])
+            rect = s.mask.paint([st["last"], xy], self.diameter, erase=st["erase"])
         except FixPicError as e:
             self.message.emit(str(e))
             return
         st["last"] = xy
+        self.strokeMoved.emit(rect)
         self.changed.emit()
 
     def end_stroke(self) -> None:

@@ -233,15 +233,26 @@ class Pipeline:
     def _prepare_mask(self, mask: np.ndarray, brush_px: float | None) -> tuple[np.ndarray, int, float | None]:
         """מסכה בינארית אחרי הרחבה: (m, רדיוס ההרחבה, brush_px בפועל)."""
         c = self.cfg
-        m = (mask > 0).astype(np.uint8)
-        if not m.any():
+        if mask.size and (mask.dtype == np.uint8 or mask.dtype == np.bool_):
+            # המלבן ישירות מהקלט, והבינאריזציה רק בתוכו (np.zeros לא נוגע בזיכרון עד הכתיבה): בלי שני מעברים על כל התמונה
+            x, y, bw, bh = cv2.boundingRect(np.ascontiguousarray(mask).view(np.uint8))
+            m = np.zeros(mask.shape, np.uint8)
+            m[y:y + bh, x:x + bw] = mask[y:y + bh, x:x + bw] > 0
+        else:
+            m = (mask > 0).astype(np.uint8)
+            x, y, bw, bh = cv2.boundingRect(m)
+        if bw == 0 or bh == 0:
             raise EmptyMaskError("לא סומן אזור")
         if c.mask_dilate_px is None and brush_px is None:
-            brush_px = estimate_brush_px(m)
+            brush_px = estimate_brush_px(m[y:y + bh, x:x + bw])
         r = dilate_radius(c.mask_dilate_px, brush_px or 0.0, c.dilate_ratio, c.dilate_min, c.dilate_max)
         if r > 0:
+            # ההרחבה רק במלבן המסכה + r (מחוצה לו אין מה להרחיב); גבול החיתוך אינו משפיע כי הוא רחוק r מכל פיקסל
+            # מסכה או שהוא קצה התמונה (שם cv2 מתעלם מהקצה בשני המקרים). זהה להרחבת התמונה כולה, בעלות לפי המסכה.
+            h, w = m.shape
+            x0, y0, x1, y1 = max(0, x - r), max(0, y - r), min(w, x + bw + r), min(h, y + bh + r)
             k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-            m = cv2.dilate(m, k)
+            m[y0:y1, x0:x1] = cv2.dilate(np.ascontiguousarray(m[y0:y1, x0:x1]), k)
         return m, r, brush_px
 
     def plan(self, mask: np.ndarray, size: int | None = None, brush_px: float | None = None) -> "PlanReport":
@@ -269,7 +280,7 @@ class Pipeline:
             else:
                 kind, eff, windows = "native", 1.0, 1
             out.append(GroupPlan(g.box, int((g.mask > 0).sum()), kind, eff, (p.width, p.height), windows))
-        return PlanReport(size, r, float(brush_px or 0.0), int((m > 0).sum()), out)
+        return PlanReport(size, r, float(brush_px or 0.0), int(cv2.countNonZero(m)), out)
 
     def tile_seams(self, mask: np.ndarray, size: int | None = None, brush_px: float | None = None,
                    min_run: int = 16) -> list[tuple[str, int, int, int]]:
@@ -510,16 +521,22 @@ class Pipeline:
         if gain is not None:        # משקל נוסף בגודל ה-box של הקבוצה, במקום (bx, by)
             ga, (gbx, gby) = gain
             alpha = alpha * ga[region[1] - gby:region[3] - gby, region[0] - gbx:region[2] - gbx]
+        # לכל פיקסל במסכה: rint(base + (out - base) * a) ב-float32. a = 1 נותן בדיוק out ו-a = 0 בדיוק base, ולכן
+        # החישוב ב-float נעשה רק על הפיקסלים שבהם 0 < a < 1 (קצה ה-Feathering ופסי המיזוג), וזהה לבייט לחישוב המלא.
         for r0 in range(cy0, cy1, STRIP):
             r1 = min(cy1, r0 + STRIP)
             sel = win_mask[r0:r1, cx0:cx1] > 0
             if not sel.any():
                 continue
             dst = win_img[r0:r1, cx0:cx1]                      # view של result
-            a = np.where(sel, alpha[r0 - cy0:r1 - cy0], 0.0)[..., None]
-            base = dst.astype(np.float32)
-            blended = np.rint(base + (out[r0:r1, cx0:cx1].astype(np.float32) - base) * a).astype(np.uint8)
-            dst[sel] = blended[sel]
+            src = out[r0:r1, cx0:cx1]
+            a = alpha[r0 - cy0:r1 - cy0]
+            np.copyto(dst, src, where=(sel & (a >= 1.0))[..., None])   # מהיר פי כמה מאינדוקס בוליאני
+            part = sel & (a > 0.0) & (a < 1.0)
+            if part.any():
+                ap = a[part][:, None]
+                base = dst[part].astype(np.float32)
+                dst[part] = np.rint(base + (src[part].astype(np.float32) - base) * ap).astype(np.uint8)
 
     def _alpha(self, m, region, f: int) -> np.ndarray:
         x0, y0, x1, y1 = region

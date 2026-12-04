@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QUrl, Qt
+from PySide6.QtCore import QEvent, QSize, QUrl, Qt
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (QDockWidget, QFileDialog, QInputDialog, QLabel, QMainWindow, QMessageBox, QProgressBar,
                                QToolBar, QToolButton)
@@ -43,6 +43,7 @@ from .brush_panel import BrushPanel
 from .canvas import Canvas
 from .convert import qimage_to_array
 from .edit_loop import EditController
+from .icons import icon
 from .mask_panel import MaskToolsPanel
 from .scroll import MIN_WINDOW, PanelScroll, initial_window_size
 from .select_panel import SelectPanel
@@ -73,6 +74,7 @@ class MainWindow(QMainWindow):
         self._error_open = False
         self._cmp_toggle = False
         self._cmp_hold = False
+        self._stroke_fast = False                 # `strokeMoved` טופל: ה-`changed` שאחריו מדולג
         self.save_quality = DEFAULT_QUALITY       # איכות JPG/WebP; נשאלת ב"שמירה בשם" ונשמרת ל-Ctrl+S
         self._runner = BackgroundRunner(self)
         self.canvas = Canvas(self)
@@ -183,16 +185,54 @@ class MainWindow(QMainWindow):
         hm.addAction(self.act_shortcuts)
         hm.addAction(self.act_about)
         tb = QToolBar(t("toolbar.main"), self)
+        tb.setObjectName("mainToolBar")
         tb.setMovable(False)
-        for a in (self.act_open, self.act_save, self.act_paste, self.act_undo, self.act_redo, self.act_reset, self.act_fit,
-                  self.act_actual, self.act_cancel, self.act_compare):
-            tb.addAction(a)
+        tb.setFloatable(False)
+        tb.setIconSize(QSize(20, 20))
+        tb.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        groups = ((self.act_open, self.act_save, self.act_paste),
+                  (self.act_undo, self.act_redo, self.act_reset, self.act_cancel),
+                  (self.act_zoom_out, self.act_zoom_in, self.act_fit, self.act_actual),
+                  (self.act_compare,))
+        for i, group in enumerate(groups):
+            if i:
+                tb.addSeparator()
+            for a in group:
+                tb.addAction(a)
+        for a in (self.act_open, self.act_save):                # הפעולות העיקריות: אייקון וטקסט
+            tb.widgetForAction(a).setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.btn_hold = QToolButton()                         # החזקה בעכבר: לחיצה מציגה את המקור, שחרור מחזיר
         self.btn_hold.setText(t("action.compare_hold"))
+        self.btn_hold.setToolTip(t("toolbar.hold_tip"))
+        self.btn_hold.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.btn_hold.pressed.connect(lambda: self._compare_hold(True))
         self.btn_hold.released.connect(lambda: self._compare_hold(False))
         tb.addWidget(self.btn_hold)
+        self.toolbar = tb
         self.addToolBar(tb)
+        self._apply_icons()
+
+    _ICONS = {"act_open": "open", "act_save": "save", "act_paste": "paste", "act_undo": "undo", "act_redo": "redo",
+              "act_reset": "reset", "act_cancel": "cancel", "act_zoom_in": "zoom_in", "act_zoom_out": "zoom_out",
+              "act_fit": "fit", "act_actual": "actual", "act_compare": "compare"}
+
+    def _apply_icons(self) -> None:
+        """אייקוני הסרגל בצבעי הפלטה הנוכחית (נקרא שוב כשמצב בהיר/כהה של Windows משתנה)."""
+        for attr, name in self._ICONS.items():
+            getattr(self, attr).setIcon(icon(name, self))
+        self.btn_hold.setIcon(icon("eye", self))
+
+    def changeEvent(self, e) -> None:
+        if e.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange) and hasattr(self, "btn_hold"):
+            self._apply_icons()
+        super().changeEvent(e)
+
+    def _update_tooltips(self) -> None:
+        """טיפ לכל פעולה: השם ואחריו הקיצור הנוכחי (מתעדכן אחרי התאמה אישית של קיצורים)."""
+        for a in self._sc_actions.values():
+            name = a.text().replace("&", "")
+            keys = a.shortcuts()
+            a.setToolTip(f"{name}  ({keys[0].toString(QKeySequence.NativeText)})" if keys else name)
 
     # ----------------------------------------------------- קיצורי מקלדת אישיים
     def apply_shortcuts(self, overrides: dict[str, list[str]] | None = None) -> None:
@@ -201,6 +241,7 @@ class MainWindow(QMainWindow):
             overrides = self.shortcut_store.load()
         for key, a in self._sc_actions.items():
             a.setShortcuts(with_hebrew(overrides.get(key, self._sc_defaults[key])))
+        self._update_tooltips()
 
     def shortcut_entries(self) -> list[tuple[str, str, list[str], list[str]]]:
         ov = self.shortcut_store.overrides
@@ -245,13 +286,20 @@ class MainWindow(QMainWindow):
 
     def _build_status(self) -> None:
         sb = self.statusBar()
+        sb.setSizeGripEnabled(False)
         self.lbl_size, self.lbl_zoom = QLabel(), QLabel()
+        for lbl in (self.lbl_size, self.lbl_zoom):
+            lbl.setProperty("pill", True)             # "גלולה" עדינה (theme.py)
+        self.lbl_zoom.setMinimumWidth(52)
+        self.lbl_zoom.setAlignment(Qt.AlignCenter)
+        self.lbl_zoom.setToolTip(t("status.zoom_tip"))
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)               # מחוון "עסוק" (אין התקדמות מדידה בטעינה/קידוד)
         self.progress.setFixedWidth(140)
         self.progress.setTextVisible(False)
         self.progress.hide()
         self.lbl_cmp = QLabel()
+        self.lbl_cmp.setProperty("pill", "accent")      # בולט: מוצג המקור ולא התמונה העובדת
         self.lbl_cmp.hide()
         sb.addPermanentWidget(self.lbl_cmp)
         self.lbl_sel = QLabel(t("select.working"))      # מחוון הבחירה החכמה (אחרי 200ms)
@@ -328,7 +376,11 @@ class MainWindow(QMainWindow):
         if self.session is None:
             self.lbl_size.setText("")
             self.lbl_zoom.setText("")
+            self.lbl_size.hide()                    # בלי תמונה: בלי "גלולות" ריקות בשורת המצב
+            self.lbl_zoom.hide()
             return
+        self.lbl_size.show()
+        self.lbl_zoom.show()
         w, h = self.session.size
         self.lbl_size.setText(t("status.size", w=w, h=h))
         self.lbl_zoom.setText(t("status.zoom", percent=round(self.canvas.scale * 100)))
@@ -430,6 +482,7 @@ class MainWindow(QMainWindow):
         self.brush_panel.applyRequested.connect(self._apply_now)
         self.brush_panel.restoreChanged.connect(self._restore_changed)
         self.brush_panel.featherChanged.connect(lambda px: setattr(self.controller, "feather_px", px))
+        c.strokeMoved.connect(self._stroke_moved)
         c.changed.connect(self._edit_changed)
         c.imageChanged.connect(self._image_changed)
         cv.compareHoldChanged.connect(self._compare_hold)
@@ -488,8 +541,18 @@ class MainWindow(QMainWindow):
             self.brush_panel.set_erase(False)
         self._refresh()
 
+    def _stroke_moved(self, rect) -> None:
+        """המשך משיכה: רק אזור המסכה שהשתנה מתעדכן ומצויר מחדש (בלי הקטנה מחדש של כל המסכה ובלי ציור כל הקנבס).
+        ה-`changed` שבא מיד אחריו מדולג (`_edit_changed`): בזמן משיכה מצב הכפתורים אינו משתנה, והוא מתרענן בשחרור."""
+        self._stroke_fast = True
+        self.canvas.mask_region_changed(rect)
+
     def _edit_changed(self) -> None:
-        self.canvas.update()
+        if self._stroke_fast:
+            self._stroke_fast = False
+            if self.controller.stroking:
+                return
+        self.canvas.settle_overlay()
         self.mask_panel.refresh()
         self._refresh()
         if self.controller.indicator_on:
@@ -859,8 +922,14 @@ class MainWindow(QMainWindow):
     def dragEnterEvent(self, e) -> None:
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
+            self.canvas.set_drop_highlight(True)
+
+    def dragLeaveEvent(self, e) -> None:
+        self.canvas.set_drop_highlight(False)
+        super().dragLeaveEvent(e)
 
     def dropEvent(self, e) -> None:
+        self.canvas.set_drop_highlight(False)
         urls: list[QUrl] = [u for u in e.mimeData().urls() if u.isLocalFile()]
         if not urls:
             self._error("error.not_image_drop")

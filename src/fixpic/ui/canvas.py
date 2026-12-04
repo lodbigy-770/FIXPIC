@@ -37,12 +37,13 @@ from typing import Callable
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from ..imgio import composite_on
 from ..strings import t
+from .theme import drop_colors, workspace_color
 
 MIN_SCALE, MAX_SCALE = 0.02, 32.0
 ZOOM_STEP = 1.25
@@ -57,6 +58,7 @@ MIN_GESTURE_PX = 4                # מלבן קטן מזה במסך נחשב ל�
 GESTURE_STEP_PX = 2               # מרחק מינימלי במסך בין נקודות לאסו/משיכה
 HOLD_KEYS = (Qt.Key_B, 0x05E0)    # B ובמקלדת עברית נ
 PAN_STEP = 60                     # פיקסלי מסך להזזה בגלגלת (Shift/Alt)
+OVERLAY_MARGIN = 0.25             # שולי חלון המטמון של שכבת המסכה (חלק מהנראה, מכל צד): הזזה בתוכם לא מחשבת מחדש
 
 
 def _half(a: np.ndarray, w2: int, h2: int) -> np.ndarray:
@@ -66,11 +68,16 @@ def _half(a: np.ndarray, w2: int, h2: int) -> np.ndarray:
 
 
 class Pyramid:
-    """רמות הקטנה של תמונת RGB. רמה 0 משתפת את המערך המקורי (ללא העתקה)."""
+    """רמות הקטנה של תמונת RGB. רמה 0 משתפת את המערך המקורי (ללא העתקה).
+
+    לציור, רמות 1 ומעלה מומרות (בעצלות, בפעם הראשונה שמציירים מהן) לעותק `Format_RGB32`: זה הפורמט שמנוע הציור של
+    Qt מצייר ממנו ישירות, בלי המרת RGB888 לכל פיקסל בכל ציור (נמדד: פי 2.3 מהיר יותר בהקטנה חלקה). רמה 0 נשארת RGB888
+    (בלי עותק נוסף בגודל מלא); בזום של 100% ומעלה מציירים ממנה רק חלון קטן."""
 
     def __init__(self, rgb: np.ndarray) -> None:
         self.arrays: list[np.ndarray] = []
         self.levels: list[QImage] = []
+        self._fast: dict[int, QImage] = {}
         cur = np.ascontiguousarray(rgb)
         while True:
             self.arrays.append(cur)
@@ -79,6 +86,24 @@ class Pyramid:
                 break
             cur = _half(cur, cur.shape[1] // 2, cur.shape[0] // 2)
         self.w, self.h = self.levels[0].width(), self.levels[0].height()
+
+    def display(self, k: int) -> QImage:
+        """התמונה לציור ברמה `k` (רמה 0: ה-RGB888 המשותף; אחרות: עותק RGB32 שמור)."""
+        if k == 0:
+            return self.levels[0]
+        img = self._fast.get(k)
+        if img is None:
+            img = self._fast[k] = self.levels[k].convertToFormat(QImage.Format_RGB32)
+        return img
+
+    def _refresh_fast(self, k: int, x0: int, y0: int, x1: int, y1: int) -> None:
+        img = self._fast.get(k)
+        if img is None:
+            return
+        p = QPainter(img)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.drawImage(QPoint(x0, y0), self.levels[k], QRect(x0, y0, x1 - x0, y1 - y0))
+        p.end()
 
     def update_region(self, level0: np.ndarray, box: tuple[int, int, int, int]) -> None:
         """מחליף את רמה 0 ב-`level0` (אותן מידות) ומחשב מחדש בכל רמה רק את האזור שמכסה את `box` (x0, y0, x1, y1).
@@ -97,6 +122,7 @@ class Pyramid:
                 break
             dst[y0:y1, x0:x1] = cv2.resize(prev[2 * y0:2 * y1, 2 * x0:2 * x1], (x1 - x0, y1 - y0),
                                            interpolation=cv2.INTER_AREA)
+            self._refresh_fast(k, x0, y0, x1, y1)
 
     def level_for(self, scale: float) -> int:
         if scale >= 1:
@@ -104,9 +130,19 @@ class Pyramid:
         return min(int(math.floor(math.log2(1 / scale))), len(self.levels) - 1)
 
 
-def _color_table(rgb: tuple[int, int, int], opacity: int) -> list[int]:
-    """טבלת צבעים של 256 ערכים: ערך מסכה i -> צבע עם שקיפות i*opacity/255 (ARGB, לא premultiplied)."""
-    return [QColor(rgb[0], rgb[1], rgb[2], i * opacity // 255).rgba() for i in range(256)]
+def _nearest(o0: int, o1: int, n_src: int, n_out: int) -> np.ndarray:
+    """אינדקסי מקור להגדלה בשיטת השכן הקרוב: פיקסל פלט o (מתוך n_out) -> floor(o * n_src / n_out). מחושב זהה לחלון
+    שלם ולתת-אזור שלו, ולכן עדכון אזורי של שכבה מוגדלת זהה לבייט לחישוב מלא."""
+    return np.minimum((np.arange(o0, o1, dtype=np.float64) * (n_src / n_out)).astype(np.intp), n_src - 1)
+
+
+def _color_table(rgb: tuple[int, int, int], opacity: int) -> np.ndarray:
+    """טבלת צבעים של 256 ערכים: ערך מסכה i -> צבע עם שקיפות i*opacity/255, כ-ARGB32 **premultiplied** (uint32).
+    השכבה נבנית ישירות בפורמט שמנוע הציור של Qt ממזג בלי המרה (Indexed8 הומר מחדש לכל ציור)."""
+    i = np.arange(256, dtype=np.uint32)
+    a = i * opacity // 255
+    r, g, b = (np.uint32(c) * a // 255 for c in rgb)
+    return (a << 24) | (r << 16) | (g << 8) | b
 
 
 class Canvas(QWidget):
@@ -152,7 +188,8 @@ class Canvas(QWidget):
         self._cmp_pyr: Pyramid | None = None
         self._cmp_badge = ""
         self._hold_key = False
-        self._ov_cache: dict | None = None    # {"key", "items": [(QImage, QRectF, array)]}
+        self._drop_hl = False                 # קובץ נגרר מעל החלון (הדגשת אזור הגרירה)
+        self._ov_cache: dict | None = None   # {"key", "items": [(QImage, QRectF, array)]}
         self._pend_cache: tuple | None = None # (refs, union)
         self._tables = {MASK_COLOR: _color_table(MASK_COLOR, OVERLAY_OPACITY),
                         PENDING_COLOR: _color_table(PENDING_COLOR, OVERLAY_OPACITY),
@@ -315,35 +352,63 @@ class Canvas(QWidget):
         self._pend_cache = (list(masks), union)       # מחזיק הפניות: זהות המערכים לא נעשית ישנה
         return union
 
+    def _overlay_key(self, layer, pend, prop) -> tuple:
+        """מפתח המטמון של השכבות: הכל חוץ מההזזה (`offset`) ומגודל החלון, שאינם משנים את התוכן המוקטן."""
+        return (layer.version if layer is not None else -1, id(layer), id(pend), id(prop), self.restore_mode,
+                self.transparent_mode, self.scale)
+
+    def _layer_color(self) -> tuple[int, int, int]:
+        return SELECT_COLOR if self.restore_mode else SCRIBBLE_NEG_COLOR if self.transparent_mode else MASK_COLOR
+
     def _overlay_items(self, vis: QRectF) -> list[tuple[QImage, QRectF, np.ndarray]]:
-        """תמונות-השכבה לציור (ממוטמן). כל פריט: (QImage ברזולוציית מסך, מלבן יעד במסך, המערך שמאחורי ה-QImage)."""
+        """תמונות-השכבה לציור (ממוטמן). כל פריט: (QImage ברזולוציית מסך, מלבן יעד במסך, המערך שמאחורי ה-QImage).
+
+        המטמון מחושב על חלון התמונה הנראה **ועוד שוליים** (`OVERLAY_MARGIN` מכל צד, חתוך לתמונה), ונשמר כל עוד הזום והתוכן
+        לא השתנו והחלק הנראה נשאר בתוך החלון: הזזה (Pan) רק מזיזה את מלבן היעד ואינה מקטינה מחדש את המסכה (בהתאמה לחלון כל
+        התמונה בחלון, כך שהזזה לעולם לא מחשבת מחדש)."""
         layer = self.mask_layer
         pend = self._pending_union()
         prop = self._proposal
+        key = self._overlay_key(layer, pend, prop)
+        c = self._ov_cache
+        if c is not None and c["key"] == key:
+            wx0, wy0, wx1, wy1 = c["win"]
+            if (math.floor(vis.left()) >= wx0 and math.floor(vis.top()) >= wy0 and math.ceil(vis.right()) <= wx1
+                    and math.ceil(vis.bottom()) <= wy1):
+                return self._place(c["items"])
         if (layer is None or layer.empty) and pend is None and prop is None:
             return []
-        key = (layer.version if layer is not None else -1, id(pend), id(prop), self.restore_mode, self.transparent_mode, self.scale, self.offset.x(),
-               self.offset.y(), self.width(), self.height())
-        if self._ov_cache is not None and self._ov_cache["key"] == key:
-            return self._ov_cache["items"]
+        mx, my = vis.width() * OVERLAY_MARGIN, vis.height() * OVERLAY_MARGIN
+        iw, ih = (self.pyr.w, self.pyr.h) if self.pyr is not None else (math.ceil(vis.right()), math.ceil(vis.bottom()))
+        win = (max(0, math.floor(vis.left() - mx)), max(0, math.floor(vis.top() - my)),
+               min(iw, math.ceil(vis.right() + mx)), min(ih, math.ceil(vis.bottom() + my)))
         items = []
         prop_origin = (prop.rect[0], prop.rect[1]) if prop is not None else (0, 0)
-        for arr, color, origin in ((pend, PENDING_COLOR, (0, 0)),
-                                   (None if layer is None or layer.empty else layer.array,
-                                    (SELECT_COLOR if self.restore_mode else SCRIBBLE_NEG_COLOR if self.transparent_mode else MASK_COLOR),
-                                    (0, 0)),
-                                   (prop.window if prop is not None else None, SELECT_COLOR, prop_origin)):
+        for kind, arr, color, origin in (("pend", pend, PENDING_COLOR, (0, 0)),
+                                         ("layer", None if layer is None or layer.empty else layer.array,
+                                          self._layer_color(), (0, 0)),
+                                         ("prop", prop.window if prop is not None else None, SELECT_COLOR, prop_origin)):
             if arr is None:
                 continue
-            it = self._render_overlay(arr, color, vis, origin)
+            it = self._render_overlay(arr, color, QRectF(win[0], win[1], win[2] - win[0], win[3] - win[1]), origin)
             if it is not None:
+                it["kind"] = kind
                 items.append(it)
-        self._ov_cache = {"key": key, "items": items, "refs": (pend, prop)}   # מחזיק הפניות: id לא ייעשה ישן
-        return items
+        self._ov_cache = {"key": key, "win": win, "items": items, "refs": (pend, prop)}   # הפניות: id לא ייעשה ישן
+        return self._place(items)
+
+    def _place(self, items: list[dict]) -> list[tuple[QImage, QRectF, np.ndarray]]:
+        s, ox, oy = self.scale, self.offset.x(), self.offset.y()
+        out = []
+        for it in items:
+            x0, y0, x1, y1 = it["src"]
+            out.append((it["img"], QRectF(x0 * s + ox, y0 * s + oy, (x1 - x0) * s, (y1 - y0) * s), it["buf"]))
+        return out
 
     def _render_overlay(self, mask: np.ndarray, color: tuple[int, int, int], vis: QRectF,
-                        origin: tuple[int, int] = (0, 0)):
-        """`mask` ממוקם בפינה `origin` (x, y) של התמונה (חלון הצעה); ברירת מחדל = מסכה בגודל התמונה."""
+                        origin: tuple[int, int] = (0, 0)) -> dict | None:
+        """`mask` ממוקם בפינה `origin` (x, y) של התמונה (חלון הצעה); ברירת מחדל = מסכה בגודל התמונה. `vis` = חלון התמונה
+        לחישוב. מחזיר {"img", "buf", "src": (x0, y0, x1, y1) בפיקסלי תמונה, "color"} או None אם אין חפיפה."""
         h, w = mask.shape
         ox, oy = origin
         x0, y0 = max(ox, math.floor(vis.left())), max(oy, math.floor(vis.top()))
@@ -352,16 +417,64 @@ class Canvas(QWidget):
             return None
         win = mask[y0 - oy:y1 - oy, x0 - ox:x1 - ox]
         ow, oh = max(1, round((x1 - x0) * self.scale)), max(1, round((y1 - y0) * self.scale))
-        interp = cv2.INTER_AREA if self.scale < 1 else cv2.INTER_NEAREST
-        small = cv2.resize(win, (ow, oh), interpolation=interp)
-        stride = (ow + 3) & ~3                                   # QImage דורש שורות מיושרות ל-4 בתים
-        buf = np.zeros((oh, stride), np.uint8)
-        buf[:, :ow] = small
-        img = QImage(buf.data, ow, oh, stride, QImage.Format_Indexed8)
-        img.setColorTable(self._tables[color])
-        dst = QRectF(x0 * self.scale + self.offset.x(), y0 * self.scale + self.offset.y(),
-                     (x1 - x0) * self.scale, (y1 - y0) * self.scale)
-        return img, dst, buf
+        if self.scale < 1:
+            small = cv2.resize(win, (ow, oh), interpolation=cv2.INTER_AREA)
+        else:
+            small = win[_nearest(0, oh, y1 - y0, oh)][:, _nearest(0, ow, x1 - x0, ow)]
+        buf = np.ascontiguousarray(self._tables[color][small])   # uint32 ARGB premultiplied, רציף (QImage דורש)
+        img = QImage(buf.data, ow, oh, ow * 4, QImage.Format_ARGB32_Premultiplied)
+        return {"img": img, "buf": buf, "src": (x0, y0, x1, y1), "color": color, "origin": origin}
+
+    def mask_region_changed(self, rect: tuple[int, int, int, int] | None) -> None:
+        """שכבת המסכה השתנתה רק במלבן `rect` (x0, y0, x1, y1 בפיקסלי תמונה), למשל בתנועת מברשת. במקום להקטין מחדש את כל
+        המסכה בציור הבא, מעדכן במטמון רק את האזור הזה ומצייר מחדש רק אותו במסך. אם המטמון אינו תואם בדיוק את הגרסה
+        הקודמת (שינוי נוסף שלא דווח), נופל לחישוב מלא בציור הבא; בכל מקרה מצויר מחדש רק האזור ששונה."""
+        layer = self.mask_layer
+        if rect is None or layer is None or self.pyr is None:
+            return
+        x0, y0, x1, y1 = (int(v) for v in rect)
+        dirty = QRectF(x0 * self.scale + self.offset.x(), y0 * self.scale + self.offset.y(),
+                       (x1 - x0) * self.scale, (y1 - y0) * self.scale).toAlignedRect().adjusted(-2, -2, 2, 2)
+        c = self._ov_cache
+        key = self._overlay_key(layer, self._pending_union(), self._proposal)
+        if c is not None and c["key"][1:] == key[1:] and c["key"][0] == layer.version - 1:
+            item = next((it for it in c["items"] if it["kind"] == "layer"), None)
+            if item is None:
+                self._ov_cache = None                       # השכבה הייתה ריקה: חישוב מלא (זול, פעם אחת)
+            else:
+                self._patch_overlay(item, layer.array, (x0, y0, x1, y1))
+                c["key"] = key
+        self.update(dirty)
+
+    def settle_overlay(self) -> None:
+        """ציור מחדש מלא; אם השכבה עודכנה בקירוב בזמן משיכה (הקטנה), מחשבים אותה מחדש במדויק (פעם אחת, בשחרור)."""
+        if self._ov_cache is not None and self._ov_cache.get("approx"):
+            self._ov_cache = None
+        self.update()
+
+    def _patch_overlay(self, item: dict, mask: np.ndarray, rect: tuple[int, int, int, int]) -> None:
+        sx0, sy0, sx1, sy1 = item["src"]
+        rx0, ry0, rx1, ry1 = max(rect[0], sx0), max(rect[1], sy0), min(rect[2], sx1), min(rect[3], sy1)
+        if rx0 >= rx1 or ry0 >= ry1:
+            return                                          # מחוץ לחלון השמור (ולכן מחוץ למסך)
+        buf = item["buf"]
+        oh, ow = buf.shape
+        ox, oy = item["origin"]
+        fx, fy = ow / (sx1 - sx0), oh / (sy1 - sy0)
+        px0, py0 = max(0, math.floor((rx0 - sx0) * fx) - 1), max(0, math.floor((ry0 - sy0) * fy) - 1)
+        px1, py1 = min(ow, math.ceil((rx1 - sx0) * fx) + 1), min(oh, math.ceil((ry1 - sy0) * fy) + 1)
+        qx0, qy0 = sx0 + math.floor(px0 / fx), sy0 + math.floor(py0 / fy)
+        qx1, qy1 = min(sx1, sx0 + math.ceil(px1 / fx)), min(sy1, sy0 + math.ceil(py1 / fy))
+        if qx0 >= qx1 or qy0 >= qy1 or px0 >= px1 or py0 >= py1:
+            return
+        if self.scale < 1:
+            # הקטנה: קירוב בגבולות האזור (משקלות INTER_AREA תלויים בחלון כולו); `settle_overlay` מחשב מדויק בשחרור
+            small = cv2.resize(mask[qy0:qy1, qx0:qx1], (px1 - px0, py1 - py0), interpolation=cv2.INTER_AREA)
+            self._ov_cache["approx"] = True
+        else:                                               # הגדלה: אותה מפת אינדקסים כמו בחישוב המלא, ולכן זהה בדיוק
+            sub = mask[sy0 - oy:sy1 - oy, sx0 - ox:sx1 - ox]
+            small = sub[_nearest(py0, py1, sy1 - sy0, oh)][:, _nearest(px0, px1, sx1 - sx0, ow)]
+        buf[py0:py1, px0:px1] = self._tables[item["color"]][small]
 
     # ---------------------------------------------------------------- תמונה
     @property
@@ -441,12 +554,65 @@ class Canvas(QWidget):
         return vis.intersected(QRectF(0, 0, self.pyr.w, self.pyr.h))
 
     # ------------------------------------------------------------------ ציור
-    def paintEvent(self, _) -> None:
+    def set_drop_highlight(self, on: bool) -> None:
+        """מדגיש את אזור הגרירה (קובץ נגרר מעל החלון)."""
+        if on != self._drop_hl:
+            self._drop_hl = on
+            self.update()
+
+    def _paint_empty(self, p: QPainter) -> None:
+        """מצב "אין תמונה": אזור גרירה מעוגל במרכז, עם איור תמונה, כותרת והסבר."""
+        border, muted, accent = drop_colors(self)
+        w = min(self.width() - 48, 520)
+        h = min(self.height() - 48, 300)
+        if w < 120 or h < 90:
+            p.setPen(muted)
+            p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, t("hint.drop_title"))
+            return
+        box = QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        edge = accent if self._drop_hl else border
+        fill = QColor(accent)
+        fill.setAlpha(28 if self._drop_hl else 10)
+        p.setBrush(fill)
+        p.setPen(QPen(edge, 2, Qt.DashLine, Qt.RoundCap))
+        p.drawRoundedRect(box, 16, 16)
+        # איור: מסגרת תמונה עם הר ושמש
+        cx, top = box.center().x(), box.top() + h * 0.18
+        art = QRectF(cx - 34, top, 68, 52)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(accent, 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawRoundedRect(art, 8, 8)
+        p.drawEllipse(QPointF(art.left() + 19, art.top() + 17), 5, 5)
+        p.drawPolyline([QPointF(art.left() + 6, art.bottom() - 7), QPointF(art.left() + 26, art.top() + 27),
+                        QPointF(art.left() + 38, art.top() + 37), QPointF(art.left() + 48, art.top() + 29),
+                        QPointF(art.right() - 6, art.bottom() - 7)])
+        f = p.font()
+        title = QFont(f)
+        title.setPointSizeF(max(f.pointSizeF(), 9) * 1.45)
+        title.setWeight(QFont.DemiBold)
+        y = art.bottom() + 14
+        p.setFont(title)
+        p.setPen(self.palette().windowText().color())
+        th = p.fontMetrics().height()
+        p.drawText(QRectF(box.left() + 12, y, w - 24, th), Qt.AlignCenter, t("hint.drop_title"))
+        y += th + 6
+        p.setFont(f)
+        p.setPen(muted)
+        bh = p.fontMetrics().height() * 2 + 4
+        p.drawText(QRectF(box.left() + 16, y, w - 32, bh), Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap,
+                   t("hint.empty"))
+        small = QFont(f)
+        small.setPointSizeF(max(f.pointSizeF(), 9) * 0.9)
+        p.setFont(small)
+        p.drawText(QRectF(box.left() + 12, box.bottom() - 34, w - 24, 22), Qt.AlignCenter, t("hint.formats"))
+        p.setFont(f)
+
+    def paintEvent(self, e) -> None:
         p = QPainter(self)
-        p.fillRect(self.rect(), self.palette().window())
+        p.fillRect(e.rect(), workspace_color(self))
         if self.pyr is None:
-            p.setPen(self.palette().windowText().color())
-            p.drawText(self.rect().adjusted(24, 24, -24, -24), Qt.AlignCenter | Qt.TextWordWrap, t("hint.empty"))
+            self._paint_empty(p)
             p.end()
             return
         vis = self.visible_source_rect()
@@ -458,7 +624,7 @@ class Canvas(QWidget):
             dst = QRectF(vis.x() * self.scale + self.offset.x(), vis.y() * self.scale + self.offset.y(),
                          vis.width() * self.scale, vis.height() * self.scale)
             p.setRenderHint(QPainter.SmoothPixmapTransform, self.scale < 2)
-            p.drawImage(dst, pyr.levels[lvl], src)
+            p.drawImage(dst, pyr.display(lvl), src)
             p.setRenderHint(QPainter.SmoothPixmapTransform, False)
             if not self._comparing:
                 for img, rect, _keep in self._overlay_items(vis):    # `_keep` מחזיק את הזיכרון שמאחורי ה-QImage
@@ -586,8 +752,15 @@ class Canvas(QWidget):
         else:
             super().mousePressEvent(e)
 
+    def _cursor_rect(self, pos: QPointF | None) -> QRect:
+        """מלבן המסך שעיגול המברשת סביב `pos` תופס (כולל עובי הקו), לציור מחדש חלקי."""
+        if pos is None:
+            return QRect()
+        r = max(1.5, self.brush_diameter * self.scale / 2) + 4
+        return QRectF(pos.x() - r, pos.y() - r, 2 * r, 2 * r).toAlignedRect()
+
     def mouseMoveEvent(self, e) -> None:
-        self._hover = e.position()
+        old, self._hover = self._hover, e.position()
         if self._drag is not None:
             self.pan_by(e.position() - self._drag)
             self._drag = e.position()
@@ -597,10 +770,12 @@ class Canvas(QWidget):
             e.accept()
         elif self._stroking is not None:
             self.strokeMoved.emit(self._stroke_point(e))
-            self.update()
+            # רק עיגול המברשת (הישן והחדש); את אזור המסכה שהשתנה מצייר מחדש מי שמחובר (`mask_region_changed`/`update`)
+            self.update(self._cursor_rect(old).united(self._cursor_rect(self._hover)))
             e.accept()
         elif self.painting:
-            self.update()                # עיגול המברשת עוקב אחרי העכבר
+            # עיגול המברשת עוקב אחרי העכבר: מציירים מחדש רק את שני מיקומיו, לא את כל התמונה
+            self.update(self._cursor_rect(old).united(self._cursor_rect(self._hover)))
 
     def mouseReleaseEvent(self, e) -> None:
         if self._drag is not None and (e.button() == Qt.MiddleButton or e.button() == Qt.LeftButton):
@@ -692,8 +867,8 @@ class Canvas(QWidget):
         self.update()
 
     def leaveEvent(self, e) -> None:
-        self._hover = None
-        self.update()
+        old, self._hover = self._hover, None
+        self.update(self._cursor_rect(old))
         super().leaveEvent(e)
 
     def keyPressEvent(self, e) -> None:

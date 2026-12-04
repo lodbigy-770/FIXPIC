@@ -33,11 +33,17 @@ def _should_merge(a, b, size, ratio, min_margin):
 
 def group_mask(m: np.ndarray, size: int, margin_ratio: float = 0.25, min_margin: int = 16,
                max_components: int = 256) -> list[Group]:
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    # הרכיבים מחושבים רק במלבן המסכה (מסכה קטנה בתמונה של 12-24MP לא תעלה כמו התמונה כולה); הקואורדינטות מוזזות
+    # בחזרה, ו-labels נחתך רק בתוך קופסאות הקבוצות, שכולן בתוך המלבן.
+    ox, oy, bw, bh = cv2.boundingRect(m)
+    if bw == 0 or bh == 0:
+        return []
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(np.ascontiguousarray(m[oy:oy + bh, ox:ox + bw]),
+                                                           connectivity=8)
     if n <= 1:
         return []
-    boxes = [(int(stats[i, 0]), int(stats[i, 1]), int(stats[i, 0] + stats[i, 2]), int(stats[i, 1] + stats[i, 3]))
-             for i in range(1, n)]
+    boxes = [(int(stats[i, 0]) + ox, int(stats[i, 1]) + oy, int(stats[i, 0] + stats[i, 2]) + ox,
+              int(stats[i, 1] + stats[i, 3]) + oy) for i in range(1, n)]
     ids = [[i] for i in range(1, n)]
     if len(boxes) > max_components:                   # הגנה מ-O(n²): קבוצה אחת לכל המסכה
         boxes, ids = [_union_all(boxes)], [list(range(1, n))]
@@ -58,7 +64,7 @@ def group_mask(m: np.ndarray, size: int, margin_ratio: float = 0.25, min_margin:
     out = []
     for k in order:
         x0, y0, x1, y1 = boxes[k]
-        crop = labels[y0:y1, x0:x1]
+        crop = labels[y0 - oy:y1 - oy, x0 - ox:x1 - ox]
         gm = (crop > 0) if len(ids[k]) == n - 1 else np.isin(crop, ids[k])
         out.append(Group((x0, y0, x1, y1), gm.astype(np.uint8)))
     return out

@@ -340,7 +340,10 @@ class TestCanvasOverlay:
         n2 = len(calls)
         c.pan_by(QPointF(5, 5))
         c.grab()
-        assert len(calls) > n2                                              # וכן הזזה
+        assert len(calls) == n2                                             # הזזה בתוך חלון המטמון: בלי חישוב מחדש
+        c.zoom_at(QPointF(50, 50), 1.5)
+        c.grab()
+        assert len(calls) > n2                                              # זום כן
 
     def test_empty_layer_and_no_pending_skip_overlay_work(self, app, monkeypatch):
         c, layer = painted_canvas()

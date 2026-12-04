@@ -12,15 +12,19 @@ from .crash_dialog import CrashNotifier
 from .engine import default_engine_factory
 from .icon import app_icon, set_windows_app_id
 from .main_window import MainWindow
+from .theme import apply_theme
 
 
-def create_app(argv: list[str] | None = None) -> QApplication:
-    """QApplication קיים או חדש, עם כיוון RTL ושם האפליקציה (עברית בלבד, PARITY-SPEC §2)."""
+def create_app(argv: list[str] | None = None, *, theme: bool = True) -> QApplication:
+    """QApplication קיים או חדש, עם כיוון RTL ושם האפליקציה (עברית בלבד, PARITY-SPEC §2), וערכת העיצוב (`theme.py`:
+    Fusion, בהיר/כהה לפי Windows)."""
     set_windows_app_id()
     app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv)
     app.setLayoutDirection(Qt.RightToLeft)
     app.setApplicationName(t("app.name"))
     app.setWindowIcon(app_icon())           # אייקון לכל החלונות והדיאלוגים, וסרגל המשימות
+    if theme:
+        apply_theme(app)
     return app
 
 

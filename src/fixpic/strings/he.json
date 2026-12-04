@@ -44,7 +44,11 @@
   "action.brush_bigger": "מברשת גדולה יותר",
   "action.brush_smaller": "מברשת קטנה יותר",
 
-  "hint.empty": "גררו תמונה לכאן, או פתחו קובץ (Ctrl+O), או הדביקו מהלוח (Ctrl+V)",
+  "hint.drop_title": "גררו תמונה לכאן",
+  "hint.empty": "או פתחו קובץ (Ctrl+O), או הדביקו מהלוח (Ctrl+V)",
+  "hint.formats": "PNG · JPG · WebP · BMP · TIFF · GIF",
+  "toolbar.hold_tip": "לחצו והחזיקו כדי לראות את התמונה המקורית (גם מקש B)",
+  "status.zoom_tip": "רמת הזום (גלגלת העכבר מגדילה ומקטינה, 0 מתאים לחלון)",
 
   "status.ready": "מוכן",
   "status.loading": "טוען…",

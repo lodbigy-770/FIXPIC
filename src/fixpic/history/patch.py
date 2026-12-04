@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..errors import InvalidInputError
+from ..pixels import scatter_rgb
 
 Box = tuple[int, int, int, int]   # x0, y0, x1, y1 (x1/y1 בלעדיים)
 _LEVEL = 1   # דחיסת המסכה בלבד
@@ -79,7 +80,7 @@ class Patch:
         x0, y0, x1, y1 = self.box
         sub = self._sub_mask()
         new_rgb = rgb.copy()
-        new_rgb[y0:y1, x0:x1][sub] = self.after_rgb if forward else self.before_rgb
+        scatter_rgb(new_rgb[y0:y1, x0:x1], sub, self.after_rgb if forward else self.before_rgb)
         new_alpha = None
         if alpha is not None:
             new_alpha = alpha.copy()

@@ -30,6 +30,7 @@ from ..errors import (EmptyMaskError, FixPicError, InvalidInputError, OutOfMemor
 from ..history import DEFAULT_MAX_BYTES, DEFAULT_MAX_STEPS, History, Patch
 from ..imgio import LoadedImage, SaveResult, save_image
 from ..pipeline import InpaintResult, Progress
+from ..pixels import gather_rgb
 from .alpha import fill_alpha
 from .mask_layer import MaskLayer
 
@@ -209,8 +210,8 @@ class Session:
         box = (x, y, x + bw, y + bh)
         try:
             sub = em[y:y + bh, x:x + bw] > 0
-            before = self._rgb[y:y + bh, x:x + bw][sub]
-            after = img[y:y + bh, x:x + bw][sub]
+            before = gather_rgb(self._rgb[y:y + bh, x:x + bw], sub)
+            after = gather_rgb(img[y:y + bh, x:x + bw], sub)
             a_before = a_after = None
             if self._alpha is not None:
                 a_before = self._alpha[y:y + bh, x:x + bw][sub]
@@ -251,8 +252,8 @@ class Session:
                 self.mask.clear()
                 return None
             wv = wt[sub][:, None]
-            before = self._rgb[y0:y1, x0:x1][sub]
-            orig = self._orig_rgb[y0:y1, x0:x1][sub]
+            before = gather_rgb(self._rgb[y0:y1, x0:x1], sub)
+            orig = gather_rgb(self._orig_rgb[y0:y1, x0:x1], sub)
             after = np.rint(before * (1 - wv) + orig * wv).astype(np.uint8)
             a_before = a_after = None
             if self._alpha is not None:
@@ -271,8 +272,10 @@ class Session:
         self.history.push(patch)
         return patch
 
-    def _soft_window(self, rect: tuple[int, int, int, int], window: np.ndarray, feather_px: int) -> np.ndarray:
-        """משקל רך (uint8 0..255, בגודל התמונה) של אובייקט `window` בתוך `rect`: טשטוש גאוסי של המסכה, 0 מחוץ לשוליים."""
+    def _soft_window(self, rect: tuple[int, int, int, int], window: np.ndarray, feather_px: int
+                     ) -> tuple[tuple[int, int, int, int], np.ndarray]:
+        """משקל רך (uint8 0..255) של אובייקט `window` בתוך `rect`: טשטוש גאוסי של המסכה. מחזיר (מלבן מורחב בשוליים,
+        המשקל בתוכו); מחוץ למלבן המשקל 0."""
         h, w = self._rgb.shape[:2]
         x0, y0, x1, y1 = (int(v) for v in rect)
         if (not isinstance(window, np.ndarray) or window.ndim != 2 or window.shape != (y1 - y0, x1 - x0)
@@ -286,26 +289,42 @@ class Session:
         core = np.zeros((py1 - py0, px1 - px0), np.float32)
         core[y0 - py0:y1 - py0, x0 - px0:x1 - px0] = (window > 0)
         wt = cv2.GaussianBlur(core, (2 * f + 1, 2 * f + 1), max(f / 2.0, 0.5)) if f > 0 else core
-        w8 = np.zeros((h, w), np.uint8)
-        w8[py0:py1, px0:px1] = np.rint(wt * 255).astype(np.uint8)
-        return w8
+        return (px0, py0, px1, py1), np.rint(wt * 255).astype(np.uint8)
 
-    def _apply_alpha_factor(self, factor: np.ndarray) -> Patch | None:
-        """מכפיל את ה-Alpha (נוצר מלא אם לא היה) ב-`factor` (uint8 0..255, בגודל התמונה). RGB אינו משתנה. צעד Undo אחד;
-        None אם לא השתנה דבר. **עלות:** ה-Patch שומר את הפיקסלים ששונו (עד כ-8 בייט לפיקסל)."""
+    def _apply_alpha_factor(self, rect: tuple[int, int, int, int], factor: np.ndarray, outside: int) -> Patch | None:
+        """מכפיל את ה-Alpha (נוצר מלא אם לא היה) ב-factor (uint8 0..255): `factor` בתוך `rect`, ו-`outside` (0 או 255) בכל
+        השאר. RGB אינו משתנה. צעד Undo אחד; None אם לא השתנה דבר. **עלות:** ה-Patch שומר את הפיקסלים ששונו (עד כ-8
+        בייט לפיקסל). `outside` = 255 (ללא שינוי מחוץ למלבן, כי (a·255+127)//255 = a): החישוב רק בתוך המלבן."""
         h, w = self._rgb.shape[:2]
+        rx0, ry0, rx1, ry1 = rect
         a_before_full = self._alpha if self._alpha is not None else np.full((h, w), 255, np.uint8)
-        a_after_full = ((a_before_full.astype(np.uint16) * factor + 127) // 255).astype(np.uint8)
-        diff = a_after_full != a_before_full
-        if not diff.any():
+
+        def scaled(a: np.ndarray, f: np.ndarray) -> np.ndarray:
+            t = a.astype(np.uint16)
+            t *= f
+            t += 127
+            t //= 255
+            return t.astype(np.uint8)
+
+        if outside == 255:
+            ox, oy = rx0, ry0
+            a_before = a_before_full[ry0:ry1, rx0:rx1]
+            a_after = scaled(a_before, factor)
+        else:                       # outside == 0: מחוץ למלבן ה-Alpha מתאפס, (a·0+127)//255 = 0
+            ox = oy = 0
+            a_before = a_before_full
+            a_after = np.zeros((h, w), np.uint8)
+            a_after[ry0:ry1, rx0:rx1] = scaled(a_before_full[ry0:ry1, rx0:rx1], factor)
+        diff = a_after != a_before
+        x, y, bw, bh = cv2.boundingRect(diff.view(np.uint8))
+        if bw == 0 or bh == 0:
             return None
-        x, y, bw, bh = cv2.boundingRect(diff.astype(np.uint8))
-        box = (x, y, x + bw, y + bh)
+        box = (ox + x, oy + y, ox + x + bw, oy + y + bh)
         try:
             sub = diff[y:y + bh, x:x + bw]
-            before = self._rgb[y:y + bh, x:x + bw][sub]
+            before = gather_rgb(self._rgb[box[1]:box[3], box[0]:box[2]], sub)
             patch = Patch.create(self.history.next_id(), box, (h, w), sub, before, before.copy(),
-                                 a_before_full[y:y + bh, x:x + bw][sub], a_after_full[y:y + bh, x:x + bw][sub])
+                                 a_before[y:y + bh, x:x + bw][sub], a_after[y:y + bh, x:x + bw][sub])
             new_rgb, new_alpha = patch.apply(self._rgb, a_before_full, forward=True)
         except MemoryError as e:
             raise OutOfMemoryError(f"נגמר הזיכרון בשינוי השקיפות: {e}") from e
@@ -322,12 +341,14 @@ class Session:
         הקצה מוחלק (טשטוש גאוסי של המסכה, `feather_px` 0..16). RGB אינו משתנה, רק Alpha (נוצר מלא אם לא היה, כך ש-Undo של
         צעדים קודמים בלי Alpha ממשיך לעבוד). צעד Undo אחד; None אם לא השתנה דבר."""
         self._check_idle()
-        return self._apply_alpha_factor(self._soft_window(rect, window, feather_px))
+        r, wt = self._soft_window(rect, window, feather_px)
+        return self._apply_alpha_factor(r, wt, 0)
 
     def make_transparent(self, rect: tuple[int, int, int, int], window: np.ndarray, feather_px: int = 2) -> Patch | None:
         """ההפך מ-`remove_background`: האזור `window` (בתוך `rect`) הופך שקוף והשאר נשאר."""
         self._check_idle()
-        return self._apply_alpha_factor(255 - self._soft_window(rect, window, feather_px))
+        r, wt = self._soft_window(rect, window, feather_px)
+        return self._apply_alpha_factor(r, 255 - wt, 255)
 
     def make_transparent_from_mask(self, feather_px: int | None = None) -> Patch | None:
         """מברשת שקיפות: אזור המסכה הנוכחית הופך שקוף (Feathering כמו בשחזור, ברירת מחדל 3). המסכה מתרוקנת תמיד."""
@@ -342,7 +363,8 @@ class Session:
         x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(w, x + bw + pad), min(h, y + bh + pad)
         core = m[y0:y1, x0:x1]
         try:
-            patch = self._apply_alpha_factor(255 - self._soft_window((x0, y0, x1, y1), core * np.uint8(255), f))
+            r, wt = self._soft_window((x0, y0, x1, y1), core * np.uint8(255), f)
+            patch = self._apply_alpha_factor(r, 255 - wt, 255)
         finally:
             self.mask.clear()
         return patch

@@ -44,6 +44,8 @@ class SelectPanel(QWidget):
         }
         self._group = QButtonGroup(self)
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(6)
         for name, r in self.radios.items():
             self._group.addButton(r)
             lay.addWidget(r)
@@ -62,8 +64,10 @@ class SelectPanel(QWidget):
         self.spin.valueChanged.connect(self._tolerance_from_user)
         self.lbl_hint = QLabel()
         self.lbl_hint.setWordWrap(True)
+        self.lbl_hint.setProperty("hint", True)          # תיבת רמז מעוצבת (theme.py)
         lay.addWidget(self.lbl_hint)
         self.btn_accept = QPushButton(t("select.accept"))
+        self.btn_accept.setProperty("primary", True)
         self.btn_cancel = QPushButton(t("select.cancel"))
         self.btn_bg = QPushButton(t("select.remove_bg"))
         lay.addWidget(self.btn_accept)
